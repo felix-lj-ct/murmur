@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from murmur import PIPELINE_VERSION, chunks, cloud, gain, paths, store, transcript, voices
-from murmur.attribute import attribute, span_key, unknown_spans
+from murmur.attribute import attribute, embed_candidate_spans, span_key, unknown_spans
 
 PROGRESS_TEXT = {"prepare": "准备音频", "speakers": "识别说话人", "transcribe": "转写", "align": "对齐",
                  "voices": "比对声音", "attribute": "整理", "upload": "上传到云端", "cloud": "云端转写"}
@@ -236,8 +236,8 @@ def _process(db, rec_id, convert, run_stage1, run_stage2, emit, run_embed, norma
         else:
             raw = run_stage2(wav, work / "stage1.json", progress)
         (work / "raw.json").write_text(json.dumps(raw, ensure_ascii=False))
-        spans = unknown_spans(stage1, raw)
-        if spans:                      # 不在任何说话段里的句子按声音认；算不出来也不影响转写，留「未知」
+        spans = embed_candidate_spans(stage1, raw)
+        if spans:                      # 给所有足够长的句子算声纹：用于声纹变化防合并、误标复核与未知句认人；算不出来也不影响转写
             progress("voices")
             try:
                 _save_span_vectors(work, run_embed(wav, spans, progress))
@@ -273,7 +273,7 @@ def embed_spans(rec_id: str, convert=convert, run_embed=run_embed, emit=emit_jso
     work = paths.work_dir(rec_id)
     stage1 = json.loads((work / "stage1.json").read_text())
     raw = json.loads((work / "raw.json").read_text())
-    spans = unknown_spans(stage1, raw)
+    spans = embed_candidate_spans(stage1, raw)
     n = 0
     if spans:
         wav = work / "a.wav"

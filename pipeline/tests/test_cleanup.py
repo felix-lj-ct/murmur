@@ -284,3 +284,10 @@ def test_missing_deepseek_key_is_reported_as_an_error_event(murmur_home, monkeyp
     with pytest.raises(cleanup.CleanupError):
         cleanup.run(REC, emit=seen.append)
     assert "DeepSeek 的 key" in seen[-1]["error"]
+
+
+def test_tidy_prompt_forbids_mixing_different_speakers_into_one_paragraph():
+    prompt = cleanup.TIDY_SYSTEM
+    assert "误标为同一个人" in prompt
+    assert "必须拆成独立段落" in prompt
+    assert "参会人" in prompt and "未知" in prompt

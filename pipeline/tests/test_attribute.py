@@ -209,3 +209,68 @@ def test_each_unlike_line_is_assigned_on_its_own():
     v = {"20000": [1.0, 0.0], "22000": [0.0, 1.0]}            # 一个像 S1，一个像 S2
     out = attribute(voice_stage(), two_unknown_sentences(), START, {}, span_vectors=v)
     assert texts(out) == [("S1", "前一句。"), ("S2", "后一句。")]
+
+
+# ---- 防混人：句内说话人切换按词级时间戳拆句 + 同标签相邻句声纹变化防合并 + 明显误标声纹复核 ----
+
+def test_intrasentence_speaker_switch_splits_at_clause_boundary():
+    # 一句内前 1.2s 是 S1、后 1.2s 是 S2，中间有逗号，不再用多数票把 S2 吞掉
+    st = stage([turn(0.0, 2.2, "S1"), turn(2.2, 4.0, "S2")], dur=10.0)
+    text = "我把这个删掉了，不用设成默认就能删。"
+    spans = [
+        (1.0, 1.2, 0, 1), (1.2, 1.4, 1, 2), (1.4, 1.6, 2, 3), (1.6, 1.8, 3, 4),
+        (1.8, 2.0, 4, 5), (2.0, 2.1, 5, 6), (2.1, 2.2, 6, 8),   # 到「了，」
+        (2.3, 2.5, 8, 9), (2.5, 2.7, 9, 10), (2.7, 2.9, 10, 11), (2.9, 3.1, 11, 12),
+        (3.1, 3.3, 12, 13), (3.3, 3.5, 13, 14), (3.5, 3.7, 14, 15), (3.7, 3.9, 15, 18),
+    ]
+    out = attribute(st, raw(text, spans), START, {})
+    assert texts(out) == [("S1", "我把这个删掉了，"), ("S2", "不用设成默认就能删。")]
+
+
+def test_short_intrasentence_glitch_is_not_split():
+    # 末尾只有 0.2s / 1 个字落到 S2，属于边界毛刺，不拆句
+    st = stage([turn(0.5, 1.85, "S1"), turn(1.9, 3.0, "S2")])
+    rw = raw("甲乙丙丁戊。", [(1.0, 1.2, 0, 1), (1.2, 1.4, 1, 2), (1.4, 1.6, 2, 3), (1.6, 1.8, 3, 4), (1.9, 2.1, 4, 6)])
+    assert texts(attribute(st, rw, START, {})) == [("S1", "甲乙丙丁戊。")]
+
+
+def test_same_speaker_lines_with_unlike_voices_stay_separate():
+    # 两句都标为 S1 且间隔 < 2s，但声纹余弦为 0（< SAME_VOICE_MIN），必须拆为两段不合并
+    st = voice_stage([turn(10.0, 15.0, "S1")])
+    rw = {"chunks": [{"start": 0, "end": 30, "text": "前一句。后一句。",
+                      "items": [{"start": 10.5, "end": 11.5, "from": 0, "to": 4},
+                                {"start": 12.0, "end": 13.0, "from": 4, "to": 8}]}]}
+    v = {"10500": [1.0, 0.0], "12000": [0.0, 1.0]}
+    out = attribute(st, rw, START, {}, span_vectors=v)
+    assert texts(out) == [("S1", "前一句。"), ("S2", "后一句。")]
+
+
+def test_same_speaker_lines_with_unlike_voices_stay_separate_even_when_reassignment_unsure():
+    # 后一句被误标为 S1，声纹像未知第三人（与 S1 余弦 0，与 S2 也不足 0.7），应拆出且降为「?」
+    st = voice_stage([turn(10.0, 15.0, "S1")])
+    rw = {"chunks": [{"start": 0, "end": 30, "text": "前一句。后一句。",
+                      "items": [{"start": 10.5, "end": 11.5, "from": 0, "to": 4},
+                                {"start": 12.0, "end": 13.0, "from": 4, "to": 8}]}]}
+    v = {"10500": [1.0, 0.0], "12000": [0.2, 0.6]}
+    out = attribute(st, rw, START, {}, span_vectors=v)
+    assert texts(out) == [("S1", "前一句。"), ("?", "后一句。")]
+
+
+def test_same_speaker_lines_with_alike_voices_still_merge():
+    st = voice_stage([turn(10.0, 15.0, "S1")])
+    rw = {"chunks": [{"start": 0, "end": 30, "text": "前一句。后一句。",
+                      "items": [{"start": 10.5, "end": 11.5, "from": 0, "to": 4},
+                                {"start": 12.0, "end": 13.0, "from": 4, "to": 8}]}]}
+    v = {"10500": [0.95, 0.31], "12000": [0.98, 0.20]}
+    out = attribute(st, rw, START, {}, span_vectors=v)
+    assert texts(out) == [("S1", "前一句。后一句。")]
+
+
+def test_embed_candidate_spans_includes_known_and_unknown_sentences_over_min_duration():
+    from murmur.attribute import embed_candidate_spans
+    st = voice_stage([turn(10.0, 13.0, "S1")])
+    rw = {"chunks": [{"start": 0, "end": 30, "text": "短。已知长句。未知长句。",
+                      "items": [{"start": 10.0, "end": 10.4, "from": 0, "to": 2},
+                                {"start": 11.0, "end": 12.0, "from": 2, "to": 7},
+                                {"start": 20.0, "end": 21.0, "from": 7, "to": 12}]}]}
+    assert embed_candidate_spans(st, rw) == [[11.0, 12.0], [20.0, 21.0]]
