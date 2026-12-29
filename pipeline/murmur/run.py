@@ -14,11 +14,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from murmur import PIPELINE_VERSION, chunks, cloud, gain, paths, store, transcript, voices
+from murmur import PIPELINE_VERSION, chunks, cloud, gain, paths, segment, store, transcript, voices
 from murmur.attribute import attribute, embed_candidate_spans, span_key, unknown_spans
 
 PROGRESS_TEXT = {"prepare": "准备音频", "speakers": "识别说话人", "transcribe": "转写", "align": "对齐",
-                 "voices": "比对声音", "attribute": "整理", "upload": "上传到云端", "cloud": "云端转写"}
+                 "voices": "比对声音", "attribute": "整理", "upload": "上传到云端", "cloud": "云端转写",
+                 "segment": "分段识别", "stitch": "正在拼接整理"}
 
 
 class Emitter:
@@ -263,6 +264,270 @@ def _process(db, rec_id, convert, run_stage1, run_stage2, emit, run_embed, norma
         raise
 
 
+def _process_segment_unlocked(
+    db,
+    rec_id: str,
+    seg_index: int,
+    audio_path: str,
+    convert=convert,
+    run_stage1=run_stage1,
+    run_stage2=run_stage2,
+    emit=emit_json,
+    run_embed=run_embed,
+    normalize=gain.normalize,
+    engine: str = "local",
+    run_cloud=cloud.transcribe,
+    total_segments: int | None = None,
+) -> dict:
+    """单段识别内部实现（调用方已持有 rec_id 锁）：转 wav → normalize → Stage 1 → Stage 2 → 句级声纹。"""
+    rec = store.recording(db, rec_id)
+    if rec is None:
+        raise ValueError(f"没有这条录音：{rec_id}")
+    seg_dir = paths.work_dir(rec_id) / "segments" / f"{seg_index:03d}"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    wav = seg_dir / "a.wav"
+    err_file = seg_dir / "error.txt"
+    err_file.unlink(missing_ok=True)
+
+    def _update_db_progress(text: str) -> None:
+        cur = store.recording(db, rec_id)
+        if cur is None:
+            return
+        if cur["status"] == "recording":
+            store.set_progress(db, rec_id, text)
+        else:
+            store.set_status(db, rec_id, "processing", progress=text)
+
+    def emit_seg_progress() -> None:
+        line = {"stage": "segment", "n": seg_index, **({"total": total_segments} if total_segments else {})}
+        emit(line)
+        text = f"分段识别 {seg_index}/{total_segments}" if total_segments else f"分段识别 第 {seg_index} 段"
+        _update_db_progress(text)
+
+    def sub_progress(stage, n=None, total=None):
+        # 保持顶层展示为分段进度，同时向前端透出子阶段（若前端需要）
+        emit_seg_progress()
+
+    emit_seg_progress()
+    convert(audio_path, wav)
+    try:
+        gain_db = normalize(wav)
+    except Exception as e:
+        _log(f"[{rec_id}][seg {seg_index}] normalize failed: {e}")
+        gain_db = 0.0
+    stage1 = run_stage1(wav, sub_progress, threshold_for(db, rec_id))
+    limit = asr_chunk_for(db, rec_id)
+    if limit:
+        stage1 = {
+            **stage1,
+            "chunks_vad": stage1["chunks"],
+            "chunks": chunks.split(
+                stage1["chunks"],
+                stage1.get("loudness_db") or [],
+                stage1.get("loudness_step") or 0.1,
+                limit,
+            ),
+        }
+    stage1_path = seg_dir / "stage1.json"
+    stage1_path.write_text(json.dumps(stage1, ensure_ascii=False))
+    if engine == "assemblyai":
+        raw = run_cloud(audio_path, sub_progress)
+    else:
+        raw = run_stage2(wav, stage1_path, sub_progress)
+    (seg_dir / "raw.json").write_text(json.dumps(raw, ensure_ascii=False))
+
+    spans = embed_candidate_spans(stage1, raw)
+    span_vecs_count = 0
+    if spans:
+        try:
+            span_vecs_count = _save_span_vectors(seg_dir, run_embed(wav, spans, sub_progress))
+        except Exception as e:
+            _log(f"[{rec_id}][seg {seg_index}] embed spans failed: {e}")
+    else:
+        (seg_dir / "span_vectors.json").write_text("{}")
+
+    meta = {
+        "index": seg_index,
+        "audio_path": str(audio_path),
+        "gain_db": gain_db,
+        "engine": engine,
+        "duration": stage1.get("duration", 0.0),
+        "span_vectors": span_vecs_count,
+    }
+    (seg_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False))
+    for f in ("a.wav", "stage1.part.json", "raw.part.json", "spans.part.json", "vectors.part.json"):
+        (seg_dir / f).unlink(missing_ok=True)
+    return meta
+
+
+def process_segment(
+    rec_id: str,
+    seg_index: int,
+    audio_path: str,
+    convert=convert,
+    run_stage1=run_stage1,
+    run_stage2=run_stage2,
+    emit=emit_json,
+    run_embed=run_embed,
+    normalize=gain.normalize,
+    engine: str | None = None,
+    run_cloud=cloud.transcribe,
+    total_segments: int | None = None,
+) -> dict:
+    """对录音的第 seg_index 段（1-based）运行 Stage 1 + Stage 2 + 句级声纹，结果写入 work/<id>/segments/<NNN>/。"""
+    db = store.connect()
+    lock = job_lock(rec_id)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        chosen = engine_for(db, rec_id, engine)
+        meta = _process_segment_unlocked(
+            db, rec_id, seg_index, audio_path,
+            convert=convert, run_stage1=run_stage1, run_stage2=run_stage2,
+            emit=emit, run_embed=run_embed, normalize=normalize,
+            engine=chosen, run_cloud=run_cloud, total_segments=total_segments,
+        )
+        emit({"stage": "segment_done", "n": seg_index, **({"total": total_segments} if total_segments else {})})
+        return meta
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        _log(f"[{rec_id}][seg {seg_index}] failed: {msg}")
+        seg_dir = paths.work_dir(rec_id) / "segments" / f"{seg_index:03d}"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        (seg_dir / "error.txt").write_text(msg)
+        rec = store.recording(db, rec_id)
+        if rec is not None and rec["status"] != "recording":
+            store.set_status(db, rec_id, "failed", error=f"第 {seg_index} 段识别失败：{msg}")
+        emit({"error": msg})
+        raise
+    finally:
+        lock.close()
+
+
+def stitch(
+    rec_id: str,
+    audio_paths: list[str] | None = None,
+    convert=convert,
+    run_stage1=run_stage1,
+    run_stage2=run_stage2,
+    emit=emit_json,
+    run_embed=run_embed,
+    normalize=gain.normalize,
+    engine: str | None = None,
+    run_cloud=cloud.transcribe,
+    concat=segment.concat_audio,
+    threshold: float = segment.CROSS_SEGMENT_THRESHOLD,
+) -> int:
+    """把一条录音的所有分段识别结果与音频拼接为完整录音，执行跨段说话人统一 + attribute() 归属 + 写库 + 生成文稿。
+    若某些分段尚未识别（如崩溃恢复），会自动补跑该分段。"""
+    db = store.connect()
+    lock = job_lock(rec_id)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        rec = store.recording(db, rec_id)
+        if rec is None:
+            raise ValueError(f"没有这条录音：{rec_id}")
+        work = paths.work_dir(rec_id)
+        segs_root = work / "segments"
+        chosen = engine_for(db, rec_id, engine)
+
+        # 确定分段列表：优先用显式传入的 audio_paths；否则从 work/<id>/segments/ 扫描
+        seg_entries: list[tuple[int, str | None]] = []
+        if audio_paths:
+            seg_entries = [(i, p) for i, p in enumerate(audio_paths, 1)]
+        elif segs_root.exists():
+            dirs = sorted((d for d in segs_root.iterdir() if d.is_dir() and d.name.isdigit()), key=lambda d: int(d.name))
+            for d in dirs:
+                idx = int(d.name)
+                mp = d / "meta.json"
+                ap = json.loads(mp.read_text()).get("audio_path") if mp.exists() else None
+                seg_entries.append((idx, ap))
+
+        if not seg_entries:
+            raise ValueError(f"{rec_id} 没有可拼接的分段")
+
+        total = len(seg_entries)
+        loaded_segments: list[dict] = []
+        resolved_audios: list[Path] = []
+        gains: list[tuple[float, float]] = []
+
+        for idx, ap in seg_entries:
+            seg_dir = segs_root / f"{idx:03d}"
+            st1_path = seg_dir / "stage1.json"
+            raw_path = seg_dir / "raw.json"
+            if not (st1_path.exists() and raw_path.exists()):
+                if not ap or not Path(ap).exists():
+                    err_txt = (seg_dir / "error.txt").read_text().strip() if (seg_dir / "error.txt").exists() else "分段结果缺失"
+                    raise RuntimeError(f"第 {idx} 段未完成识别：{err_txt}")
+                _process_segment_unlocked(
+                    db, rec_id, idx, ap,
+                    convert=convert, run_stage1=run_stage1, run_stage2=run_stage2,
+                    emit=emit, run_embed=run_embed, normalize=normalize,
+                    engine=chosen, run_cloud=run_cloud, total_segments=total,
+                )
+            st1 = json.loads(st1_path.read_text())
+            raw = json.loads(raw_path.read_text())
+            sv_path = seg_dir / "span_vectors.json"
+            sv = json.loads(sv_path.read_text()) if sv_path.exists() else {}
+            meta_path = seg_dir / "meta.json"
+            meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+            loaded_segments.append({"stage1": st1, "raw": raw, "span_vectors": sv})
+            gains.append((float(st1.get("duration") or 0.0), float(meta.get("gain_db") or 0.0)))
+            cand_audio = ap or meta.get("audio_path")
+            if cand_audio and Path(cand_audio).exists():
+                resolved_audios.append(Path(cand_audio))
+
+        emit({"stage": "stitch"})
+        store.set_status(db, rec_id, "processing", progress=PROGRESS_TEXT["stitch"])
+
+        # 拼接音频文件为最终 recordings/<id>.m4a（若尚未生成）
+        final_audio = Path(rec["audio_path"])
+        if resolved_audios and not final_audio.exists():
+            concat(resolved_audios, final_audio)
+
+        # 合并 stage1 / raw / span_vectors 并做跨段说话人声纹聚类
+        merged_stage1, merged_raw, merged_sv = segment.stitch_data(loaded_segments, threshold=threshold)
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "stage1.json").write_text(json.dumps(merged_stage1, ensure_ascii=False))
+        (work / "raw.json").write_text(json.dumps(merged_raw, ensure_ascii=False))
+        if merged_sv:
+            (work / "span_vectors.json").write_text(json.dumps(merged_sv))
+
+        total_dur = sum(d for d, _ in gains)
+        avg_gain = round(sum(d * g for d, g in gains) / total_dur, 2) if total_dur > 0 else 0.0
+        store.set_gain(db, rec_id, avg_gain)
+
+        emit({"stage": "attribute"})
+        store.set_status(db, rec_id, "processing", progress=PROGRESS_TEXT["attribute"])
+        n = _attribute_one(db, rec)
+        store.set_engine(db, rec_id, chosen)
+        store.bump_trev(db, rec_id)
+        store.set_status(
+            db, rec_id, "done",
+            duration=rec["duration"] or merged_stage1["duration"],
+            pipeline_version=PIPELINE_VERSION,
+        )
+        transcript.write(db, rec_id)
+
+        # 最终音频已就绪后，清理临时分段 .aac 与中间目录
+        if final_audio.exists():
+            for p in resolved_audios:
+                if p.resolve() != final_audio.resolve():
+                    p.unlink(missing_ok=True)
+        shutil.rmtree(segs_root, ignore_errors=True)
+
+        emit({"stage": "done", "utterances": n})
+        return n
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        _log(f"[{rec_id}][stitch] failed: {msg}")
+        if store.recording(db, rec_id) is not None:
+            store.set_status(db, rec_id, "failed", error=msg)
+        emit({"error": msg})
+        raise
+    finally:
+        lock.close()
+
+
 def embed_spans(rec_id: str, convert=convert, run_embed=run_embed, emit=emit_json,
                 apply_gain=gain.apply) -> int:
     """给已转写的录音补算「未知」句子的声纹（早于这个功能的录音），然后重新归属。需要重新取出音频（几秒）。"""
@@ -364,6 +629,19 @@ def delete_recording(rec_id: str, emit=emit_json) -> None:
     try:
         from murmur import cleanup                     # 晚导入：cleanup 依赖本模块的 emit_json
         files = [Path(rec["audio_path"]), transcript.path_for(rec["started_at"]), cleanup.path_for(rec["started_at"])]
+        # 同时清理可能残留的分段 .aac 文件（rec-x.aac、rec-x.2.aac…）
+        audio_p = Path(rec["audio_path"])
+        base = audio_p.with_suffix("")
+        aac1 = base.with_suffix(".aac")
+        if aac1.exists():
+            files.append(aac1)
+        idx = 2
+        while True:
+            aac_n = base.parent / f"{base.name}.{idx}.aac"
+            if not aac_n.exists():
+                break
+            files.append(aac_n)
+            idx += 1
         store.delete_recording(db, rec_id)
         for f in files:
             f.unlink(missing_ok=True)
@@ -409,6 +687,16 @@ def main(argv=None) -> int:
     pr.add_argument("--vad", type=float)
     pr.add_argument("--chunk", type=float)
     pr.add_argument("--engine", choices=["local", "assemblyai"])
+    ps = sub.add_parser("process-segment")
+    ps.add_argument("id")
+    ps.add_argument("index", type=int)
+    ps.add_argument("audio")
+    ps.add_argument("--total", type=int)
+    ps.add_argument("--engine", choices=["local", "assemblyai"])
+    st = sub.add_parser("stitch")
+    st.add_argument("id")
+    st.add_argument("audios", nargs="*")
+    st.add_argument("--engine", choices=["local", "assemblyai"])
     sub.add_parser("reattribute").add_argument("ids", nargs="*")
     e = sub.add_parser("enroll")
     e.add_argument("id")
@@ -431,6 +719,12 @@ def main(argv=None) -> int:
         if args.cmd == "process":
             kw = {k: v for k, v in (("vad", args.vad), ("asr_chunk", args.chunk), ("engine", args.engine)) if v is not None}
             process(args.id, **kw)
+        elif args.cmd == "process-segment":
+            kw = {k: v for k, v in (("total_segments", args.total), ("engine", args.engine)) if v is not None}
+            process_segment(args.id, args.index, args.audio, **kw)
+        elif args.cmd == "stitch":
+            kw = {k: v for k, v in (("engine", args.engine),) if v is not None}
+            stitch(args.id, audio_paths=args.audios or None, **kw)
         elif args.cmd == "reattribute":
             reattribute(args.ids)
         elif args.cmd == "enroll":
@@ -457,6 +751,6 @@ def main(argv=None) -> int:
             emit_json({"imported": voices.import_json(store.connect(), args.path)})
         return 0
     except Exception as e:
-        if args.cmd not in ("process", "cleanup"):             # 这两个自己已经报过 error
+        if args.cmd not in ("process", "process-segment", "stitch", "cleanup"):  # 这些命令自己已经报过 error
             emit_json({"error": str(e) or type(e).__name__})
         return 1

@@ -14,7 +14,8 @@ struct SettingsView: View {
     @State private var hasDeepSeekKey = false
 
     var body: some View {
-        Form {
+        ScrollView(.vertical) {
+            Form {
             Section("录音") {
                 Picker("音源", selection: Binding(get: { model.config.audioSource }, set: { model.setAudioSource($0) })) {
                     ForEach(AudioSource.allCases) { Text($0.label).tag($0) }
@@ -103,6 +104,27 @@ struct SettingsView: View {
                     get: { model.config.autoTranscribe }, set: { model.setAutoTranscribe($0) }))
                 Text("关掉后，录完先不转写；在弹窗或文稿页点「开始转写」，当时再选本地还是云端。")
                     .font(.caption).foregroundStyle(.secondary)
+                Picker("多久分段识别", selection: segmentMinutesBinding) {
+                    Text("不分段（录音结束后整段识别）").tag(0)
+                    Text("每 3 分钟").tag(3)
+                    Text("每 5 分钟（默认）").tag(5)
+                    Text("每 10 分钟").tag(10)
+                    Text("每 15 分钟").tag(15)
+                    if ![0, 3, 5, 10, 15].contains(model.config.segmentMinutes) {
+                        Text("每 \(model.config.segmentMinutes) 分钟（自定义）").tag(model.config.segmentMinutes)
+                    }
+                }
+                .disabled(!model.config.autoTranscribe)
+                if model.config.segmentMinutes > 0 {
+                    Stepper(
+                        "自定义分段时长：每 \(model.config.segmentMinutes) 分钟",
+                        value: segmentMinutesBinding,
+                        in: 1...60
+                    )
+                    .disabled(!model.config.autoTranscribe)
+                }
+                Text(segmentHint)
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("转写强度", selection: Binding(get: { model.config.intensity }, set: { model.setIntensity($0) })) {
                     ForEach(Intensity.allCases) { Text($0.label).tag($0) }
                 }
@@ -127,12 +149,30 @@ struct SettingsView: View {
                 Text("文件保存在本机。云端转写发送音频，AI 整理发送文字。").font(.caption).foregroundStyle(.secondary)
             }
             updateSection
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 480, idealWidth: 480, minHeight: 420, idealHeight: 640)
+        .frame(minWidth: 460, idealWidth: 520, maxWidth: .infinity, minHeight: 420, idealHeight: 680, maxHeight: .infinity)
+        .background(SettingsWindowConfigurator())
         .onAppear { name = model.config.me; model.refreshInputDevices(); hasKey = model.hasCloudKey
                      hasDeepSeekKey = model.hasDeepSeekKey }
         .onDisappear { commitName() }
+    }
+
+    private var segmentMinutesBinding: Binding<Int> {
+        Binding(
+            get: { model.config.segmentMinutes },
+            set: { model.setSegmentMinutes($0) }
+        )
+    }
+
+    private var segmentHint: String {
+        let m = model.config.segmentMinutes
+        if m <= 0 {
+            return "不分段：录音全程不切段，将在录音结束后整段识别。"
+        }
+        return "满 \(m) 分钟后在说话停顿/无声处自动切段后台识别，结束后自动拼接（短于 \(m) 分钟只产生 1 段）。"
     }
 
     private var deviceBinding: Binding<String?> {
@@ -334,5 +374,32 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+/// 确保设置窗口始终允许自由缩放（避免 SwiftUI 或系统恢复的旧窗口约束锁死高度/宽度）。
+private struct SettingsWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            Self.configure(view?.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            Self.configure(nsView?.window)
+        }
+    }
+
+    @MainActor
+    private static func configure(_ window: NSWindow?) {
+        guard let window else { return }
+        if !window.styleMask.contains(.resizable) {
+            window.styleMask.insert(.resizable)
+        }
+        window.minSize = NSSize(width: 460, height: 420)
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     }
 }

@@ -218,3 +218,46 @@ func fakePipeline(_ dir: URL, body: String) throws -> PipelineCommand {
     #expect(JobProgress.fromStored("上传到云端").stage == "upload")
     #expect(JobProgress.fromStored("云端转写").stage == "cloud")
 }
+
+@Test func segmentAndStitchProgressTextAndParsing() {
+    #expect(JobProgress(stage: "segment", n: 2, total: 3).text == "分段识别 2/3")
+    #expect(JobProgress(stage: "segment", n: 1).text == "分段识别 第 1 段")
+    #expect(JobProgress(stage: "stitch").text == "正在拼接整理")
+    #expect(JobProgress.fromStored("分段识别 2/3") == JobProgress(stage: "segment", n: 2, total: 3))
+    #expect(JobProgress.fromStored("分段识别 第 1 段") == JobProgress(stage: "segment", n: 1))
+    #expect(JobProgress.fromStored("正在拼接整理") == JobProgress(stage: "stitch"))
+    #expect((JobProgress(stage: "segment", n: 2, total: 3).fraction ?? 0) < (JobProgress(stage: "stitch").fraction ?? 0))
+}
+
+@Test func segmentMinutesDefaultsToFiveAndPersists() throws {
+    let home = try tempDir()
+    var cfg = AppConfig.load(home: home)
+    #expect(cfg.segmentMinutes == 5 && cfg.segmentSeconds == 300)
+    cfg.segmentMinutes = 0
+    try cfg.save()
+    let reloaded = AppConfig.load(home: home)
+    #expect(reloaded.segmentMinutes == 0 && reloaded.segmentSeconds == 0)
+}
+
+@MainActor @Test func segmentAndStitchJobsRunSeriallyInOrder() async throws {
+    let dir = try tempDir()
+    let cmd = try fakePipeline(dir, body: "sleep 0.1\necho '{\"stage\": \"done\", \"utterances\": 5}'")
+    var notes: [String] = []
+    let runner = PipelineRunner(command: cmd, notify: { _, body in notes.append(body) })
+    runner.enqueueSegment("rec-s", index: 1, audioPath: "/tmp/rec-s.aac", engine: .local)
+    runner.enqueueSegment("rec-s", index: 2, audioPath: "/tmp/rec-s.2.aac", engine: .local)
+    runner.enqueueStitch("rec-s", audioPaths: ["/tmp/rec-s.aac", "/tmp/rec-s.2.aac"], engine: .local)
+    await runner.waitUntilIdle()
+    let calls = try String(contentsOf: dir.appendingPathComponent("calls.txt"), encoding: .utf8)
+        .split(separator: "\n").map(String.init)
+    #expect(calls == [
+        "start process-segment rec-s 1 /tmp/rec-s.aac --total 2 --engine local",
+        "end process-segment rec-s 1 /tmp/rec-s.aac --total 2 --engine local",
+        "start process-segment rec-s 2 /tmp/rec-s.2.aac --total 2 --engine local",
+        "end process-segment rec-s 2 /tmp/rec-s.2.aac --total 2 --engine local",
+        "start stitch rec-s /tmp/rec-s.aac /tmp/rec-s.2.aac --engine local",
+        "end stitch rec-s /tmp/rec-s.aac /tmp/rec-s.2.aac --engine local",
+    ])
+    // 只有最终 stitch 完成发系统通知，分段中间不刷屏
+    #expect(notes.count == 1)
+}

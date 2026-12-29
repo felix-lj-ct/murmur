@@ -66,8 +66,15 @@ final class Recorder {
     /// 录什么；下一次开始录音时生效
     var preferredSource: AudioSource = .mic
     var lastError: String?
-    /// 录完后把录音 id 交给转写队列
+    /// 录音期间按固定时长分段识别（秒）；0 = 关闭分段
+    var segmentDuration: Double = 0
+    /// 录完后把录音 id 交给转写队列（单段/非分段模式）
     @ObservationIgnored var onFinished: (String) -> Void = { _ in }
+    /// 录音期间切出一段后回调：(recordingId, 1-based 段序号, 段音频 URL)
+    @ObservationIgnored var onSegmentReady: (String, Int, URL) -> Void = { _, _, _ in }
+    /// 多段录音结束时回调：(recordingId, 所有分段 URL 按序, 已在录音期间入队的段数)
+    @ObservationIgnored var onSegmentedFinished: (String, [URL], Int) -> Void = { _, _, _ in }
+    @ObservationIgnored private var closedSegmentCount = 0
 
     let home: URL
     @ObservationIgnored private let store: RecordingStore
@@ -103,6 +110,13 @@ final class Recorder {
             }
             mixed.onNotice = { [weak self] message in
                 Task { @MainActor in self?.captureNotice = message; Self.notify("录音状况", message) }
+            }
+            mixed.onSegmentClosed = { [weak self] index, url in
+                Task { @MainActor in
+                    guard let self, let id = self.currentId else { return }
+                    self.closedSegmentCount = max(self.closedSegmentCount, index)
+                    self.onSegmentReady(id, index, url)
+                }
             }
         }
     }
@@ -152,6 +166,10 @@ final class Recorder {
             ? InputDevice.resolve(preferred: preferredInput?.id, preferredName: preferredInput?.name,
                                   available: inputDevices(), systemDefault: systemDefaultInput())
             : InputDevice.Choice(device: nil, notice: nil)
+        if let mixed = audio as? MixedRecorder {
+            mixed.segmentDuration = segmentDuration
+        }
+        closedSegmentCount = 0
         try audio.start(url: url, device: choice.device, source: source)
         activeDevice = source == .mic ? choice.device : source.pseudoDevice
         deviceNotice = choice.notice
@@ -173,23 +191,56 @@ final class Recorder {
     /// 同步版（App 退出时）：等文件写完、转好 m4a 才返回
     func stop() {
         guard case .recording(let started) = state, let id = currentId else { return }
+        let segmented = closedSegmentCount > 0
+        let alreadyQueued = closedSegmentCount
         beginFinishing()
         audio.stop()
-        let finalized = finalize(id)
-        complete(id, started: started, finalized: finalized)
+        if segmented {
+            completeSegmented(id, started: started, alreadyQueued: alreadyQueued)
+        } else {
+            let finalized = finalize(id)
+            complete(id, started: started, finalized: finalized)
+        }
     }
 
     /// 用户点「停止」：先让界面回到空闲态，文件收尾和停采集会话都不占主线程。
     func stopAsync() async {
         guard case .recording(let started) = state, let id = currentId else { return }
+        let segmented = closedSegmentCount > 0
+        let alreadyQueued = closedSegmentCount
         beginFinishing()
         await audio.stopAsync()
+        if segmented {
+            completeSegmented(id, started: started, alreadyQueued: alreadyQueued)
+            return
+        }
         let path = (try? store.recording(id: id)?.audioPath) ?? nil
         let convert = finalizeAudio
         let finalized: Result<URL, Error>? = if let path {
             await Task.detached { Result { try convert(URL(fileURLWithPath: path)) } }.value
         } else { nil }
         complete(id, started: started, finalized: finalized)
+    }
+
+    private func completeSegmented(_ id: String, started: Date, alreadyQueued: Int) {
+        let ended = now()
+        do {
+            try store.finishRecording(id: id, endedAt: ISO8601.local(ended), duration: ended.timeIntervalSince(started))
+            let finalURL = URL(fileURLWithPath: (try? store.recording(id: id)?.audioPath) ?? home.appendingPathComponent("recordings/\(id).m4a").path)
+            let parts = LiveAudioFile.segments(for: finalURL).filter {
+                ((try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int) ?? 0) > 0
+            }
+            if parts.isEmpty {
+                onFinished(id)
+            } else {
+                onSegmentedFinished(id, parts, alreadyQueued)
+            }
+        } catch {
+            lastError = "\(error)"
+        }
+        closedSegmentCount = 0
+        currentId = nil
+        state = .idle
     }
 
     private func finalize(_ id: String) -> Result<URL, Error>? {
@@ -245,13 +296,20 @@ final class Recorder {
     }
 
     /// 上次退出时还在录的行（崩溃、被杀、断电）：边录边写的 .aac 先转成 m4a，有文件就排队转写，没有就标失败。
+    /// 若已有后台分段识别结果（work/<id>/segments/ 存在且有分段 .aac），保留分段文件交由 stitch 补跑并拼接。
     func recoverOnLaunch() {
         guard let rows = try? store.recordings(status: .recording) else { return }
+        let fm = FileManager.default
         for r in rows where r.id != currentId {
-            if let url = try? finalizeAudio(URL(fileURLWithPath: r.audioPath)) {
+            let finalURL = URL(fileURLWithPath: r.audioPath)
+            let segWork = home.appendingPathComponent("work/\(r.id)/segments")
+            let parts = LiveAudioFile.segments(for: finalURL)
+            if fm.fileExists(atPath: segWork.path), !parts.isEmpty {
+                try? store.setStatus(id: r.id, .queued)
+            } else if let url = try? finalizeAudio(finalURL) {
                 try? store.setAudioPath(id: r.id, url.path)
                 try? store.setStatus(id: r.id, .queued)
-            } else if FileManager.default.fileExists(atPath: r.audioPath) {
+            } else if fm.fileExists(atPath: r.audioPath) {
                 try? store.setStatus(id: r.id, .queued)
             } else {
                 try? store.setStatus(id: r.id, .failed, error: "录音文件不存在")

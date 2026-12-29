@@ -120,6 +120,12 @@ def set_status(db, id: str, status: str, progress=None, error=None, **fields) ->
     db.commit()
 
 
+def set_progress(db, id: str, progress: str | None) -> None:
+    """只更新进度文字，不改 status（录音中后台分段识别时保留 recording 状态）。"""
+    db.execute("update recordings set progress = ?, updated_at = ? where id = ?", (progress, now(), id))
+    db.commit()
+
+
 def replace_speakers(db, rec: str, speakers: dict) -> None:
     db.execute("delete from speakers where recording_id = ?", (rec,))
     db.executemany(

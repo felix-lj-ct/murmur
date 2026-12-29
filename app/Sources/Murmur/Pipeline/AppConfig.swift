@@ -96,6 +96,21 @@ struct AppConfig {
         set { raw["auto_transcribe"] = newValue }
     }
 
+    /// 录音期间按固定时长分段识别（分钟，默认 5；设 0 关闭分段，退回录完后整段识别）
+    var segmentMinutes: Int {
+        get {
+            if let v = raw["segment_minutes"] as? Int { return max(0, v) }
+            if let v = raw["segment_minutes"] as? Double { return max(0, Int(v)) }
+            return 5
+        }
+        set { raw["segment_minutes"] = max(0, newValue) }
+    }
+
+    /// 分段时长（秒）；0 = 关闭分段
+    var segmentSeconds: Double {
+        segmentMinutes > 0 ? Double(segmentMinutes * 60) : 0
+    }
+
     /// 全局快捷键 ⌘⇧R（默认开）
     var hotkeyEnabled: Bool {
         get { raw["hotkey_enabled"] as? Bool ?? true }

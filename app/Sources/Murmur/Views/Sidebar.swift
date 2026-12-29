@@ -105,7 +105,13 @@ struct SidebarRow: View {
         case .queued: Image(systemName: "clock").foregroundStyle(.secondary)
         case .recorded: Image(systemName: "waveform").foregroundStyle(.secondary)
         case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        case .recording: Image(systemName: "record.circle.fill").foregroundStyle(.red)
+        case .recording:
+            HStack(spacing: 4) {
+                if let progress {
+                    Text(progress.text).foregroundStyle(.secondary).monospacedDigit()
+                }
+                Image(systemName: "record.circle.fill").foregroundStyle(.red)
+            }
         case .done:
             if progress != nil { Text(progress?.text ?? "").foregroundStyle(.secondary).monospacedDigit() }
         }

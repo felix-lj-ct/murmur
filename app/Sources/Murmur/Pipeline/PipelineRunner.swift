@@ -47,10 +47,12 @@ struct JobProgress: Equatable, Sendable {
 
     var fraction: Double? {
         if stage == "glossary" { return 0.08 }
+        if stage == "stitch" { return 0.92 }
         if stage == "summary" { return 0.95 }
         guard let n, let total, total > 0 else { return nil }
         // 转写约占 70%，对齐 25%，其余 5%
         switch stage {
+        case "segment": return 0.05 + 0.85 * Double(n) / Double(total)
         case "transcribe": return 0.05 + 0.7 * Double(n) / Double(total)
         case "align": return 0.75 + 0.25 * Double(n) / Double(total)
         case "tidy": return 0.1 + 0.8 * Double(n) / Double(total)
@@ -61,12 +63,16 @@ struct JobProgress: Equatable, Sendable {
     /// pipeline 写进库里的进度文字（run.PROGRESS_TEXT，如「转写 70/413」）还原成进度
     static func fromStored(_ text: String?) -> JobProgress {
         let stages = ["准备音频": "prepare", "识别说话人": "speakers", "转写": "transcribe", "对齐": "align",
-                      "比对声音": "voices", "整理": "attribute", "上传到云端": "upload", "云端转写": "cloud"]
+                      "比对声音": "voices", "整理": "attribute", "上传到云端": "upload", "云端转写": "cloud",
+                      "分段识别": "segment", "正在拼接整理": "stitch"]
         let parts = (text ?? "").split(separator: " ")
         let stage = parts.first.flatMap { stages[String($0)] } ?? "prepare"
         if parts.count == 2 {
             let nt = parts[1].split(separator: "/").compactMap { Int($0) }
             if nt.count == 2 { return JobProgress(stage: stage, n: nt[0], total: nt[1]) }
+        } else if stage == "segment", parts.count >= 3, parts[1] == "第" {
+            let numStr = parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "段"))
+            if let n = Int(numStr) { return JobProgress(stage: "segment", n: n) }
         }
         return JobProgress(stage: stage)
     }
@@ -74,10 +80,11 @@ struct JobProgress: Equatable, Sendable {
     var text: String {
         let names = ["upload": "上传到云端", "cloud": "云端转写中", "prepare": "准备音频", "speakers": "识别说话人", "transcribe": "转写中", "align": "对齐中",
                      "voices": "比对声音", "attribute": "整理中", "done": "完成", "glossary": "提取术语中", "tidy": "大模型整理中",
-                     "summary": "大模型写纪要",
+                     "summary": "大模型写纪要", "segment": "分段识别", "stitch": "正在拼接整理",
                      "waiting": "等上一次转写结束", "queued": "排队等待转写"]
         let name = names[stage] ?? stage
         if let n, let total { return "\(name) \(n)/\(total)" }
+        if stage == "segment", let n { return "\(name) 第 \(n) 段" }
         return name
     }
 }
@@ -118,16 +125,36 @@ final class PipelineRunner {
         self.notify = notify
     }
 
+    private enum QueuedJob: Equatable {
+        case process(id: String)
+        case segment(id: String, index: Int, audioPath: String, total: Int?, engine: ASREngine?)
+        case stitch(id: String, audioPaths: [String], engine: ASREngine?)
+
+        var recordingId: String {
+            switch self {
+            case .process(let id), .segment(let id, _, _, _, _), .stitch(let id, _, _): return id
+            }
+        }
+    }
+
+    @ObservationIgnored private var jobs: [QueuedJob] = []
+    @ObservationIgnored private var currentJob: QueuedJob?
+
     /// 正在用 Claude 整理的录音（手动点的，和转写队列互不排队）
     private(set) var cleaning: Set<String> = []
 
-    var isBusy: Bool { current != nil || !queue.isEmpty || !cleaning.isEmpty || !running.isEmpty }
+    var isBusy: Bool { current != nil || !jobs.isEmpty || !cleaning.isEmpty || !running.isEmpty }
+
+    private func syncQueueView() {
+        queue = jobs.map(\.recordingId)
+    }
 
     /// vad：用这个灵敏度重新转写（界面「重新转写」）；nil = 按录音设备 / 上次选的
     /// chunk：识别更细时长段切到多少秒；0 = 改回标准；nil = 沿用这条录音上次的选择
     func enqueue(_ id: String, vad: Double? = nil, chunk: Double? = nil, engine: ASREngine? = nil) {
-        guard id != current, !queue.contains(id) else { return }
-        queue.append(id)
+        guard id != current, !jobs.contains(where: { $0.recordingId == id }) else { return }
+        jobs.append(.process(id: id))
+        syncQueueView()
         if let vad { vads[id] = vad }
         if let chunk { chunks[id] = chunk }
         if let engine { engines[id] = engine }
@@ -137,10 +164,56 @@ final class PipelineRunner {
         }
     }
 
+    /// 录音期间切出一段后入队做后台串行识别（全局与 process 共用同一串行队列，避免多 Qwen 进程并发 OOM）。
+    func enqueueSegment(_ id: String, index: Int, audioPath: String, total: Int? = nil, engine: ASREngine? = nil) {
+        let alreadyQueued = jobs.contains(where: {
+            if case .segment(let qid, let qidx, _, _, _) = $0 { return qid == id && qidx == index }
+            return false
+        })
+        let alreadyRunning: Bool = {
+            if case .segment(let cid, let cidx, _, _, _) = currentJob { return cid == id && cidx == index }
+            return false
+        }()
+        guard !alreadyQueued, !alreadyRunning else { return }
+        jobs.append(.segment(id: id, index: index, audioPath: audioPath, total: total, engine: engine))
+        syncQueueView()
+        errors[id] = nil
+        if worker == nil {
+            worker = Task { await self.drain() }
+        }
+    }
+
+    /// 多段录音结束后入队拼接任务（排在已入队的分段任务之后串行执行）。
+    func enqueueStitch(_ id: String, audioPaths: [String], engine: ASREngine? = nil) {
+        // 给同一录音尚未开始的分段任务补上总段数，让 UI 立即展示「分段识别 2/3」
+        let total = audioPaths.count
+        for i in jobs.indices {
+            if case .segment(let sid, let sidx, let sap, nil, let seng) = jobs[i], sid == id {
+                jobs[i] = .segment(id: sid, index: sidx, audioPath: sap, total: total, engine: seng)
+            }
+        }
+        let alreadyQueued = jobs.contains(where: {
+            if case .stitch(let qid, _, _) = $0 { return qid == id }
+            return false
+        })
+        let alreadyRunning: Bool = {
+            if case .stitch(let cid, _, _) = currentJob { return cid == id }
+            return false
+        }()
+        guard !alreadyQueued, !alreadyRunning else { return }
+        jobs.append(.stitch(id: id, audioPaths: audioPaths, engine: engine))
+        syncQueueView()
+        errors[id] = nil
+        if worker == nil {
+            worker = Task { await self.drain() }
+        }
+    }
+
     /// App 退出：清空队列，给正在跑的 pipeline 发 SIGTERM（它会停掉 Qwen 子进程；状态留在 processing，下次启动重排）。
     func terminateAll() {
         terminating = true
-        queue.removeAll()
+        jobs.removeAll()
+        syncQueueView()
         for pid in running { kill(pid, SIGTERM) }
     }
 
@@ -149,22 +222,52 @@ final class PipelineRunner {
     }
 
     private func drain() async {
-        while !queue.isEmpty {
-            let id = queue.removeFirst()
+        while !jobs.isEmpty {
+            let job = jobs.removeFirst()
+            syncQueueView()
+            currentJob = job
+            let id = job.recordingId
             current = id
-            progress[id] = JobProgress(stage: "prepare")
-            let args = ["process", id] + (vads.removeValue(forKey: id).map { ["--vad", String($0)] } ?? [])
-                + (chunks.removeValue(forKey: id).map { ["--chunk", String($0)] } ?? [])
-                + (engines.removeValue(forKey: id).map { ["--engine", $0.rawValue] } ?? [])
-            let result = await run(args, recordingId: id)
-            if terminating {
-                errors[id] = nil
-            } else if let err = result.error {
-                notify("转写失败", "\(describe(id))：\(err)")
-            } else {
-                notify("转写完成", "\(describe(id))已转写 · \(result.utterances ?? 0) 句")
+            switch job {
+            case .process:
+                progress[id] = JobProgress(stage: "prepare")
+                let args = ["process", id] + (vads.removeValue(forKey: id).map { ["--vad", String($0)] } ?? [])
+                    + (chunks.removeValue(forKey: id).map { ["--chunk", String($0)] } ?? [])
+                    + (engines.removeValue(forKey: id).map { ["--engine", $0.rawValue] } ?? [])
+                let result = await run(args, recordingId: id)
+                if terminating {
+                    errors[id] = nil
+                } else if let err = result.error {
+                    notify("转写失败", "\(describe(id))：\(err)")
+                } else {
+                    notify("转写完成", "\(describe(id))已转写 · \(result.utterances ?? 0) 句")
+                }
+            case .segment(_, let index, let audioPath, let total, let engine):
+                progress[id] = JobProgress(stage: "segment", n: index, total: total)
+                var args = ["process-segment", id, String(index), audioPath]
+                if let total { args += ["--total", String(total)] }
+                if let engine { args += ["--engine", engine.rawValue] }
+                let result = await run(args, recordingId: id)
+                if terminating {
+                    errors[id] = nil
+                } else if let err = result.error {
+                    errors[id] = err
+                }
+            case .stitch(_, let audioPaths, let engine):
+                progress[id] = JobProgress(stage: "stitch")
+                var args = ["stitch", id] + audioPaths
+                if let engine { args += ["--engine", engine.rawValue] }
+                let result = await run(args, recordingId: id)
+                if terminating {
+                    errors[id] = nil
+                } else if let err = result.error {
+                    notify("转写失败", "\(describe(id))：\(err)")
+                } else {
+                    notify("转写完成", "\(describe(id))已转写 · \(result.utterances ?? 0) 句")
+                }
             }
             current = nil
+            currentJob = nil
             revision += 1
         }
         worker = nil
@@ -214,9 +317,10 @@ final class PipelineRunner {
     /// 从队列里拿掉还没开始的录音；正在跑的不动。返回是否拿掉了。
     @discardableResult
     func cancelQueued(_ id: String) -> Bool {
-        guard let i = queue.firstIndex(of: id) else { return false }
-        queue.remove(at: i)
-        return true
+        let before = jobs.count
+        jobs.removeAll { $0.recordingId == id }
+        syncQueueView()
+        return jobs.count != before
     }
 
     /// 删一条录音（数据库记录、录音文件、文稿等，由 pipeline 的 delete 命令做）

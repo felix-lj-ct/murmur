@@ -19,6 +19,7 @@ DEFAULTS = {
                   "ticket、release。英文词请直接写英文。",
     "intensity": "balanced",    # 转写强度 fast / balanced / quiet，App 启动转写时读
     "quiet_db": 25,             # 小声过滤：比响亮说话低这么多 dB 的句子丢掉；null = 不过滤
+    "segment_minutes": 5,       # 录音期间分段识别时长（分钟）；0 = 关闭分段，退回录完后整段识别
 }
 
 

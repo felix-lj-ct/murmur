@@ -150,6 +150,97 @@ struct CaptureWatchdog {
     }
 }
 
+/// 静音感知切段器：满 targetDuration 后进入等待静音状态，连续出现 minSilenceDuration 的无声/停顿时切段；
+/// 若一直连续说话未见停顿，在达到 targetDuration + graceDuration 时强制切段兜底。纯逻辑，方便单测。
+struct SilenceSegmentRotator {
+    let sampleRate: Int
+    let targetSamples: Int
+    let hardCapSamples: Int
+    let frameSamples: Int
+    let minSilenceSamples: Int
+
+    /// 自适应底噪（dBFS）；只向更安静处快速下降、向环境底噪（≤ floorCapDb）缓慢上升，不被说话声拉高
+    private(set) var noiseFloorDb: Float = -60
+    private(set) var consecutiveSilentSamples: Int = 0
+    private(set) var waitingForSilence: Bool = false
+
+    static let defaultGraceDuration: Double = 45.0
+    static let defaultFrameDuration: Double = 0.05
+    static let defaultMinSilenceDuration: Double = 0.40
+    static let silenceMarginDb: Float = 8.0
+    static let minThresholdDb: Float = -55.0
+    static let maxThresholdDb: Float = -34.0
+    static let floorCapDb: Float = -42.0
+
+    init(
+        targetDuration: Double,
+        graceDuration: Double = Self.defaultGraceDuration,
+        minSilenceDuration: Double = Self.defaultMinSilenceDuration,
+        frameDuration: Double = Self.defaultFrameDuration,
+        sampleRate: Int = AudioMixer.rate
+    ) {
+        self.sampleRate = sampleRate
+        self.targetSamples = targetDuration > 0 ? Int((targetDuration * Double(sampleRate)).rounded()) : 0
+        self.hardCapSamples = targetDuration > 0
+            ? Int(((targetDuration + max(0, graceDuration)) * Double(sampleRate)).rounded())
+            : 0
+        self.frameSamples = max(1, Int((frameDuration * Double(sampleRate)).rounded()))
+        self.minSilenceSamples = max(1, Int((minSilenceDuration * Double(sampleRate)).rounded()))
+    }
+
+    var isEnabled: Bool { targetSamples > 0 }
+
+    /// 当前动态静音判定阈值（dBFS）
+    var silenceThresholdDb: Float {
+        min(Self.maxThresholdDb, max(Self.minThresholdDb, noiseFloorDb + Self.silenceMarginDb))
+    }
+
+    /// 喂入新采样块；若应在本块内切段，返回切点在本块中的采样偏移（1...samples.count），否则返回 nil。
+    mutating func checkSplit(_ samples: ArraySlice<Float>, currentSegmentSamples: Int) -> Int? {
+        guard isEnabled, !samples.isEmpty else { return nil }
+        var offset = 0
+        let start = samples.startIndex
+        let total = samples.count
+        while offset < total {
+            let len = min(frameSamples, total - offset)
+            let frame = Array(samples[(start + offset)..<(start + offset + len)])
+            let db = AudioLevel.db(frame)
+            updateNoiseFloor(db)
+            offset += len
+            let segSamples = currentSegmentSamples + offset
+            if segSamples >= targetSamples {
+                waitingForSilence = true
+                if db <= silenceThresholdDb {
+                    consecutiveSilentSamples += len
+                    if consecutiveSilentSamples >= minSilenceSamples {
+                        return offset
+                    }
+                } else {
+                    consecutiveSilentSamples = 0
+                }
+                if segSamples >= hardCapSamples {
+                    return offset
+                }
+            }
+        }
+        return nil
+    }
+
+    mutating func didRotate() {
+        consecutiveSilentSamples = 0
+        waitingForSilence = false
+    }
+
+    private mutating func updateNoiseFloor(_ db: Float) {
+        let clamped = max(-80, db)
+        if clamped < noiseFloorDb {
+            noiseFloorDb = noiseFloorDb * 0.8 + clamped * 0.2
+        } else if clamped <= Self.floorCapDb {
+            noiseFloorDb = min(Self.floorCapDb, noiseFloorDb * 0.98 + clamped * 0.02)
+        }
+    }
+}
+
 /// 录音（麦克风 / 系统声音 / 两者）：各自的数据流按主机时钟混到一条时间线上，自己写成边录边可读的 .aac，停止后转成 m4a。
 /// - 麦克风断了（锁屏、换设备、系统音频服务重启…）由看门狗自动重连，断开的那段补静音，时间线不乱；
 /// - 写文件失败换新分段接着写；
@@ -174,14 +265,21 @@ final class MixedRecorder: AudioRecording, @unchecked Sendable {
     var onFailure: (@Sendable (String) -> Void)?
     /// 出了状况但录音还在继续（断开、已自动接上）
     var onNotice: (@Sendable (String) -> Void)?
+    /// 录音期间按固定时长切段（秒）；0 = 不切段
+    var segmentDuration: Double = 0
+    /// 每切完一段触发：(1-based 段序号, 段音频文件 URL)
+    var onSegmentClosed: (@Sendable (Int, URL) -> Void)?
+    private var rotator = SilenceSegmentRotator(targetDuration: 0)
     /// 主机时钟，测试可换
     var clock: @Sendable () -> Double = { PCM.hostNow() }
 
     func start(url: URL, device: InputDevice?, source: AudioSource) throws {
         let w = try LiveAudioFile(finalURL: url)
         let now = clock()
+        let segRotator = SilenceSegmentRotator(targetDuration: segmentDuration)
         queue.sync {
             writer = w
+            rotator = segRotator
             mixer = AudioMixer(origin: now)
             micDog = CaptureWatchdog(now: now)
             systemFailedAt = nil
@@ -267,7 +365,21 @@ final class MixedRecorder: AudioRecording, @unchecked Sendable {
     private func write(_ samples: [Float]) {
         guard let writer, !samples.isEmpty else { return }
         do {
-            try writer.write(samples)
+            var remaining = samples[...]
+            while !remaining.isEmpty {
+                if let splitAt = rotator.checkSplit(remaining, currentSegmentSamples: writer.currentSegmentSamples) {
+                    let head = Array(remaining.prefix(splitAt))
+                    if !head.isEmpty { try writer.write(head) }
+                    if let closed = try writer.rotateSegment() {
+                        onSegmentClosed?(closed.index, closed.url)
+                    }
+                    rotator.didRotate()
+                    remaining = remaining.dropFirst(splitAt)
+                } else {
+                    try writer.write(Array(remaining))
+                    break
+                }
+            }
             writeFailed = false
         } catch {
             if !writeFailed { onFailure?("录音文件写不进去：\(error.localizedDescription)。请尽快停止录音并检查磁盘") }

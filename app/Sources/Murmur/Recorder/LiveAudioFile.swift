@@ -15,8 +15,13 @@ final class LiveAudioFile {
                                        interleaved: false)!
     /// 写过的采样数（含失败后换分段重写成功的），给停止后的核对用
     private(set) var samplesWritten = 0
+    /// 当前分段已写入的采样数（用于按固定时长无缝切段）
+    private(set) var currentSegmentSamples = 0
     /// 写失败、换了新分段的次数
     private(set) var recoveries = 0
+
+    var currentSegmentIndex: Int { segment }
+    var currentSegmentURL: URL { Self.segmentURL(finalURL, segment) }
 
     init(finalURL: URL) throws {
         self.finalURL = finalURL
@@ -44,12 +49,23 @@ final class LiveAudioFile {
     private func openNextSegment() throws {
         file = nil
         segment += 1
+        currentSegmentSamples = 0
         let url = Self.segmentURL(finalURL, segment)
         try? FileManager.default.removeItem(at: url)
         file = try AVAudioFile(forWriting: url, settings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: AudioMixer.rate, AVNumberOfChannelsKey: 1,
             AVEncoderBitRateKey: 96_000,
         ])
+    }
+
+    /// 无缝切段：关掉当前分段（刷盘可读）并立刻打开下一段继续写，不丢帧、不中断录音。
+    /// 若当前段尚无采样则返回 nil。
+    func rotateSegment() throws -> (index: Int, url: URL)? {
+        guard currentSegmentSamples > 0 else { return nil }
+        let closedIndex = segment
+        let closedURL = Self.segmentURL(finalURL, closedIndex)
+        try openNextSegment()
+        return (closedIndex, closedURL)
     }
 
     /// 写失败就关掉当前分段、开一个新的再写一次；还失败才抛出（交给上层提示用户）。
@@ -69,6 +85,7 @@ final class LiveAudioFile {
             try file!.write(from: buf)
         }
         samplesWritten += samples.count
+        currentSegmentSamples += samples.count
     }
 
     /// 释放 AVAudioFile 才会把最后几帧写下去

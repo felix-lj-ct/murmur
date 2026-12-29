@@ -215,3 +215,76 @@ func makeRecorder() throws -> (Recorder, FakeAudio, RecordingStore, [String]) {
     try c.save()
     #expect(AppConfig.load(home: home).audioSource == .both)
 }
+
+@Test func liveAudioFileRotatesSegmentsWithoutDroppingSamples() throws {
+    let dir = try tempDir()
+    let finalURL = dir.appendingPathComponent("rec-rot.m4a")
+    let w = try LiveAudioFile(finalURL: finalURL)
+    let halfSec = [Float](repeating: 0.1, count: AudioMixer.rate / 2)
+    try w.write(halfSec)
+    let first = try #require(try w.rotateSegment())
+    #expect(first.index == 1 && first.url == LiveAudioFile.segmentURL(finalURL, 1))
+    #expect(w.currentSegmentIndex == 2 && w.currentSegmentSamples == 0)
+    try w.write(halfSec)
+    w.close()
+    let parts = LiveAudioFile.segments(for: finalURL)
+    #expect(parts.count == 2)
+    #expect(w.samplesWritten == AudioMixer.rate)
+}
+
+@Test func silenceRotatorDelaysWhileSpeakingAndSplitsOnPause() {
+    let rate = 1000
+    var r = SilenceSegmentRotator(targetDuration: 5.0, graceDuration: 3.0, minSilenceDuration: 0.4,
+                                  frameDuration: 0.05, sampleRate: rate)
+    let speech = [Float](repeating: 0.15, count: 250)     // ~ -16.5 dBFS
+    let quiet = [Float](repeating: 0.0002, count: 250)   // ~ -74 dBFS
+
+    // 0s..5.5s 一直在说话：满 5s 后进入等待静音状态，但不切段
+    var segSamples = 0
+    for _ in 0..<22 {
+        let split = r.checkSplit(speech[...], currentSegmentSamples: segSamples)
+        #expect(split == nil)
+        segSamples += speech.count
+    }
+    #expect(r.waitingForSilence == true)
+
+    // 0.25s 静音还不够 0.40s，不切段
+    #expect(r.checkSplit(quiet[...], currentSegmentSamples: segSamples) == nil)
+    segSamples += quiet.count
+
+    // 再来 0.25s 静音（累计达 0.40s）：在静音点切段（切点为本块内第 150 个采样）
+    let split = r.checkSplit(quiet[...], currentSegmentSamples: segSamples)
+    #expect(split == 150)
+    r.didRotate()
+    #expect(r.waitingForSilence == false && r.consecutiveSilentSamples == 0)
+}
+
+@Test func silenceRotatorForcesSplitAtHardCapWhenSpeakingContinuously() {
+    let rate = 1000
+    var r = SilenceSegmentRotator(targetDuration: 5.0, graceDuration: 2.0, minSilenceDuration: 0.4,
+                                  frameDuration: 0.05, sampleRate: rate)
+    let speech = [Float](repeating: 0.2, count: 250)
+
+    var segSamples = 0
+    var splitOffset: Int?
+    for _ in 0..<32 {
+        if let s = r.checkSplit(speech[...], currentSegmentSamples: segSamples) {
+            splitOffset = segSamples + s
+            break
+        }
+        segSamples += speech.count
+    }
+    // target 5.0s + grace 2.0s = 7.0s (7000 samples) 处强制切段
+    #expect(splitOffset == 7000)
+}
+
+@Test func silenceRotatorDisabledWhenTargetDurationIsZero() {
+    let rate = 1000
+    var r = SilenceSegmentRotator(targetDuration: 0, sampleRate: rate)
+    #expect(!r.isEnabled)
+    let quiet = [Float](repeating: 0.0, count: 1000)
+    for i in 0..<10 {
+        #expect(r.checkSplit(quiet[...], currentSegmentSamples: i * 1000) == nil)
+    }
+    #expect(!r.waitingForSilence)
+}

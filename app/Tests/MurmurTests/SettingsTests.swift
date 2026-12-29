@@ -77,6 +77,32 @@ import Testing
     #expect(model.hotkeyActive)
 }
 
+@MainActor @Test func segmentMinutesSettingPersistsAndUpdatesRecorder() throws {
+    let home = try tempDir()
+    let model = AppModel(config: AppConfig.load(home: home))
+    #expect(model.config.segmentMinutes == 5)
+    #expect(model.recorder.segmentDuration == 300)
+
+    model.setSegmentMinutes(15)
+    #expect(model.config.segmentMinutes == 15)
+    #expect(model.recorder.segmentDuration == 900)
+    #expect(AppConfig.load(home: home).segmentMinutes == 15)
+
+    model.setSegmentMinutes(7)
+    #expect(model.recorder.segmentDuration == 420)
+    #expect(AppConfig.load(home: home).segmentMinutes == 7)
+
+    model.setSegmentMinutes(0)
+    #expect(model.recorder.segmentDuration == 0)
+    #expect(AppConfig.load(home: home).segmentMinutes == 0)
+
+    model.setSegmentMinutes(10)
+    model.setAutoTranscribe(false)
+    #expect(model.recorder.segmentDuration == 0)
+    model.setAutoTranscribe(true)
+    #expect(model.recorder.segmentDuration == 600)
+}
+
 @MainActor @Test func audioSourceChoicePersistsAndDrivesTheRecorderAndSensitivityDevice() throws {
     let home = try tempDir()
     let model = AppModel(config: AppConfig.load(home: home))

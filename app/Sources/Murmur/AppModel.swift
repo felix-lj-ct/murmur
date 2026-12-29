@@ -71,7 +71,20 @@ final class AppModel {
         runner.describe = { id in Self.describe(id, store: store) }
         recorder.preferredInput = config.inputDevice
         recorder.preferredSource = config.audioSource
+        recorder.segmentDuration = effectiveSegmentDuration
         recorder.onFinished = { [weak self] id in self?.recordingFinished(id) }
+        recorder.onSegmentReady = { [weak self] id, index, url in self?.segmentReady(id, index: index, url: url) }
+        recorder.onSegmentedFinished = { [weak self] id, parts, alreadyQueued in
+            self?.segmentedRecordingFinished(id, parts: parts, alreadyQueued: alreadyQueued)
+        }
+    }
+
+    /// 录音期间是否启用后台分段识别：仅在自动转写开启、segment_minutes > 0 且引擎就绪时生效。
+    private var effectiveSegmentDuration: Double {
+        guard config.autoTranscribe, config.segmentSeconds > 0 else { return 0 }
+        if config.asrEngine == .local, config.raw["local_asr_installed"] as? Bool == false { return 0 }
+        if config.asrEngine == .assemblyai, (!config.cloudConfirmed || keyProvider() == nil) { return 0 }
+        return config.segmentSeconds
     }
 
     /// 启动时：上次没录完的排队；queued 和中断的 processing 重新转写；注册快捷键。
@@ -111,6 +124,31 @@ final class AppModel {
     func recordingFinished(_ id: String) {
         if config.autoTranscribe {
             queueJob(id)
+        } else {
+            try? store.setStatus(id: id, .recorded)
+        }
+        bump()
+    }
+
+    /// 录音期间切出第 index 段：立即入队串行识别（与其它转写任务共用同一队列）
+    func segmentReady(_ id: String, index: Int, url: URL) {
+        guard config.autoTranscribe else { return }
+        let selected = engine(for: id)
+        runner.enqueueSegment(id, index: index, audioPath: url.path, total: nil, engine: selected)
+        listRevision += 1
+    }
+
+    /// 多段录音结束：把最后一段入队识别，随后入队拼接任务
+    func segmentedRecordingFinished(_ id: String, parts: [URL], alreadyQueued: Int) {
+        if config.autoTranscribe {
+            let selected = engine(for: id)
+            let total = parts.count
+            if alreadyQueued < total {
+                for idx in (alreadyQueued + 1)...total {
+                    runner.enqueueSegment(id, index: idx, audioPath: parts[idx - 1].path, total: total, engine: selected)
+                }
+            }
+            runner.enqueueStitch(id, audioPaths: parts.map(\.path), engine: selected)
         } else {
             try? store.setStatus(id: id, .recorded)
         }
@@ -160,6 +198,16 @@ final class AppModel {
             config.cloudConfirmed = true
             try? config.save()
         }
+        if vad == nil, chunk == nil, let rec = try? store.recording(id: id) {
+            let finalURL = URL(fileURLWithPath: rec.audioPath)
+            let segWork = config.home.appendingPathComponent("work/\(id)/segments")
+            let parts = LiveAudioFile.segments(for: finalURL)
+            if FileManager.default.fileExists(atPath: segWork.path), !parts.isEmpty,
+               !FileManager.default.fileExists(atPath: finalURL.path) {
+                runner.enqueueStitch(id, audioPaths: parts.map(\.path), engine: selected)
+                return
+            }
+        }
         runner.enqueue(id, vad: vad, chunk: chunk, engine: selected)
     }
 
@@ -181,6 +229,13 @@ final class AppModel {
     func setAutoTranscribe(_ on: Bool) {
         config.autoTranscribe = on
         try? config.save()
+        recorder.segmentDuration = effectiveSegmentDuration
+    }
+
+    func setSegmentMinutes(_ minutes: Int) {
+        config.segmentMinutes = minutes
+        try? config.save()
+        recorder.segmentDuration = effectiveSegmentDuration
     }
 
     /// 缺失的转写引擎路径；空 = 就绪
@@ -363,6 +418,7 @@ final class AppModel {
         }
         config.asrEngine = e
         try? config.save()
+        recorder.segmentDuration = effectiveSegmentDuration
     }
 
     var hasCloudKey: Bool { keyProvider() != nil }
@@ -550,6 +606,7 @@ final class AppModel {
         switch r.status {
         case .queued: return JobProgress(stage: "queued")
         case .processing: return JobProgress.fromStored(r.progress)
+        case .recording: return r.progress.map { JobProgress.fromStored($0) }
         default: return nil
         }
     }
