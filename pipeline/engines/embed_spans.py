@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I 模式不�
 import soundfile as sf
 from voiceprint import embed, extractor
 
-MIN_SECONDS = 0.8
+MIN_SECONDS = 0.5
 
 if __name__ == "__main__":
     wav, models, spans_path = sys.argv[1:4]

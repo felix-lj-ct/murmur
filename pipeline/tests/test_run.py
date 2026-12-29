@@ -48,7 +48,7 @@ def setup(murmur_home):
 
 def process(lines, **kw):
     return run.process(REC, convert=fake_convert, run_stage1=fake_stage1, run_stage2=kw.get("stage2", fake_stage2),
-                       emit=lines.append)
+                       run_embed=kw.get("run_embed", lambda wav, spans, on_progress: []), emit=lines.append)
 
 
 def test_process_writes_transcript_and_reports_progress(murmur_home):
@@ -62,7 +62,7 @@ def test_process_writes_transcript_and_reports_progress(murmur_home):
                                         ("S2", None, "在的。", "2026-10-30T10:00:06+08:00")]
     assert db.execute("select name from speakers where label='S1'").fetchone()[0] == "Alex"
     stages = [x.get("stage") for x in lines]
-    assert stages == ["prepare", "speakers", "transcribe", "transcribe", "align", "attribute", "done"]
+    assert stages == ["prepare", "speakers", "transcribe", "transcribe", "align", "voices", "attribute", "done"]
     assert lines[2] == {"stage": "transcribe", "n": 1, "total": 2}
     assert lines[-1]["utterances"] == 2
     work = paths.work_dir(REC)
@@ -271,8 +271,8 @@ def unk_stage2(wav, stage1_path, on_progress):
 
 
 def fake_embed(wav, spans, on_progress):
-    assert spans == [[20.0, 21.0]]
-    return [{"start": 20.0, "end": 21.0, "vector": Y}]
+    assert spans == [[1.0, 1.5], [20.0, 21.0]]
+    return [{"start": 1.0, "end": 1.5, "vector": X}, {"start": 20.0, "end": 21.0, "vector": Y}]
 
 
 def test_process_names_unknown_lines_by_voice(murmur_home):
@@ -282,7 +282,7 @@ def test_process_names_unknown_lines_by_voice(murmur_home):
                 emit=lines.append)
     rows = db.execute("select speaker_label, text from utterances order by start").fetchall()
     assert [tuple(r) for r in rows] == [("S1", "你好。"), ("S2", "后来的。")]
-    assert json.loads((paths.work_dir(REC) / "span_vectors.json").read_text()) == {"20000": Y}
+    assert json.loads((paths.work_dir(REC) / "span_vectors.json").read_text()) == {"1000": X, "20000": Y}
     assert "voices" in [x.get("stage") for x in lines]
 
 
@@ -313,9 +313,9 @@ def test_embed_spans_command_fills_in_an_older_recording(murmur_home):
                 run_embed=lambda *a: (_ for _ in ()).throw(RuntimeError("x")), emit=[].append)
     assert not (paths.work_dir(REC) / "span_vectors.json").exists()
     lines = []
-    assert run.embed_spans(REC, convert=fake_convert, run_embed=fake_embed, emit=lines.append) == 1
+    assert run.embed_spans(REC, convert=fake_convert, run_embed=fake_embed, emit=lines.append) == 2
     assert [r[0] for r in db.execute("select speaker_label from utterances order by start")] == ["S1", "S2"]
-    assert lines[-1] == {"stage": "done", "embedded": 1}
+    assert lines[-1] == {"stage": "done", "embedded": 2}
     assert not (paths.work_dir(REC) / "a.wav").exists()
 
 

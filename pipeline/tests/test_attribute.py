@@ -179,7 +179,7 @@ def test_unknown_lines_with_alike_voices_are_merged():
     assert texts(out) == [("?", "前一句。后一句。")]
 
 
-def test_same_voice_threshold_is_between_0_39_and_0_41():
+def test_same_voice_threshold_is_between_0_49_and_0_51():
     base = [0.6, 0.6]
     n = math.sqrt(0.72)
     base = [0.6 / n * 1.0, 0.6 / n]                         # 单位向量 (0.707, 0.707)
@@ -187,8 +187,8 @@ def test_same_voice_threshold_is_between_0_39_and_0_41():
         a = math.acos(cos) + math.pi / 4
         return [math.cos(a), math.sin(a)]
     st, rw = voice_stage(), two_unknown_sentences()
-    near = {"20000": base, "22000": second(0.41)}
-    far = {"20000": base, "22000": second(0.39)}
+    near = {"20000": base, "22000": second(0.51)}
+    far = {"20000": base, "22000": second(0.49)}
     assert len(texts(attribute(st, rw, START, {}, span_vectors=near, unknown_min=2.0))) == 1
     assert len(texts(attribute(st, rw, START, {}, span_vectors=far, unknown_min=2.0))) == 2
 
@@ -274,3 +274,43 @@ def test_embed_candidate_spans_includes_known_and_unknown_sentences_over_min_dur
                                 {"start": 11.0, "end": 12.0, "from": 2, "to": 7},
                                 {"start": 20.0, "end": 21.0, "from": 7, "to": 12}]}]}
     assert embed_candidate_spans(st, rw) == [[11.0, 12.0], [20.0, 21.0]]
+
+
+def test_short_overlap_switches_to_new_speaker():
+    # S1 在 0~3.0s，S2 在 2.0~5.0s 抢话（重叠 1.0s <= 2.0s），重叠区间内的词应切给新发言人 S2
+    st = stage([turn(0.0, 3.0, "S1"), turn(2.0, 5.0, "S2")], dur=10.0)
+    text = "前面说完，后面我接着讲。"
+    spans = [
+        (1.0, 1.3, 0, 1), (1.3, 1.6, 1, 2), (1.6, 1.8, 2, 3), (1.8, 2.0, 3, 5),
+        (2.1, 2.4, 5, 6), (2.4, 2.7, 6, 7), (2.7, 3.0, 7, 8), (3.0, 3.3, 8, 9),
+        (3.3, 3.6, 9, 10), (3.6, 4.0, 10, 12),
+    ]
+    out = attribute(st, raw(text, spans), START, {})
+    assert texts(out) == [("S1", "前面说完，"), ("S2", "后面我接着讲。")]
+
+
+def test_short_interjection_within_sentence_splits_at_clause():
+    # 0.35s / 2 字的短插话「对呀」在逗号处应独立拆出
+    st = stage([turn(0.0, 2.0, "S1"), turn(2.0, 3.0, "S2")], dur=10.0)
+    text = "这个不能删，对呀。"
+    spans = [
+        (0.5, 0.8, 0, 1), (0.8, 1.1, 1, 2), (1.1, 1.4, 2, 3), (1.4, 1.7, 3, 4), (1.7, 2.0, 4, 6),
+        (2.1, 2.3, 6, 7), (2.3, 2.45, 7, 9),
+    ]
+    out = attribute(st, raw(text, spans), START, {})
+    assert texts(out) == [("S1", "这个不能删，"), ("S2", "对呀。")]
+
+
+def test_intrasentence_clause_voice_drop_splits_same_speaker_sentence():
+    # 同一说话人 S1 的单句内用逗号连着两个子句，但声纹余弦为 0（< CLAUSE_VOICE_MIN），应按子句拆段
+    st = voice_stage([turn(10.0, 15.0, "S1")])
+    text = "前半句讲完，后半句换人了。"
+    spans = [
+        (10.5, 10.9, 0, 2), (10.9, 11.4, 2, 6),
+        (11.6, 12.0, 6, 9), (12.0, 12.6, 9, 13),
+    ]
+    rw = {"chunks": [{"start": 0, "end": 30, "text": text,
+                      "items": [{"start": s, "end": e, "from": f, "to": t} for s, e, f, t in spans]}]}
+    v = {"10500": [1.0, 0.0], "11600": [0.0, 1.0]}
+    out = attribute(st, rw, START, {}, span_vectors=v)
+    assert texts(out) == [("S1", "前半句讲完，"), ("S2", "后半句换人了。")]

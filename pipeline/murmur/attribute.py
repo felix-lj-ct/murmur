@@ -16,11 +16,16 @@ ENDS = set("。？！?!")
 NAME_MIN, NAME_MARGIN, TOP_K = 0.7, 0.15, 5
 UNKNOWN_MIN, UNKNOWN_MARGIN = 0.7, 0.05
 QUIET_DB = 25        # 默认 25（原 20）：会议里远处主讲人比近处低 20~25 dB，20 会把他丢掉一半
-SAME_VOICE_MIN = 0.40   # 合并相邻句子时，两句声纹相似度低于它就当成两个人，不合并（无论「?」还是已标说话人）
-VOICE_MISMATCH_MAX = 0.45      # 已标说话人的句子与本标签声纹相似度低于此值，且明显更像别人时，取消原标签重判
-VOICE_MISMATCH_MARGIN = 0.15   # 明显更像别人的最小领先幅度
-SPEAKER_SPLIT_MIN_DUR = 0.6    # 句内按词级时间戳拆说话人时，单人片段最短时长（秒），过短视为边界毛刺
-SPEAKER_SPLIT_MIN_CHARS = 4    # 句内拆说话人时，单人片段最少有效字数（不含标点空格），过短视为边界毛刺
+SAME_VOICE_MIN = 0.50          # 合并相邻句子时，两句声纹相似度低于它就当成两个人，不合并（宁可偶发拆段，绝不混人）
+CLAUSE_VOICE_MIN = 0.42        # 句内相邻子句（逗号/分号/短停顿）声纹相似度低于它时，强制按子句拆段
+VOICE_MISMATCH_MAX = 0.48      # 已标说话人的句子与本标签声纹相似度低于此值，且明显更像别人时，取消原标签重判
+VOICE_MISMATCH_MARGIN = 0.12   # 明显更像别人的最小领先幅度
+SPEAKER_SPLIT_MIN_DUR = 0.25   # 句内按词级时间戳拆说话人时，单人片段最短时长（秒），覆盖短插话
+SPEAKER_SPLIT_MIN_CHARS = 2    # 句内拆说话人时，单人片段最少有效字数（如「对呀」「没有」「改啥」）
+HARD_SPLIT_MIN_DUR = 0.6       # 无标点/无停顿硬切时，两侧各自的最短时长（秒）
+HARD_SPLIT_MIN_CHARS = 4       # 无标点/无停顿硬切时，两侧各自的最少有效字数
+OVERLAP_MAX = 2.0              # 短重叠上限（秒）：通常不会多人同时说话超过 2s，短重叠内果断切向新发言人
+CLAUSE_PAUSE = 0.35            # 句内子句切分的短停顿阈值（秒）
 CLAUSE_PUNCT = set("，,、；;：:")
 PAUSE_SPLIT = 1.2
 DANGLING_JOIN = 3.0
@@ -60,13 +65,23 @@ def _level_db(stage1, start, end) -> float:
 
 
 def _speaker_at(turns, t) -> str:
+    """查时间点 t 归属的说话人。
+    若 t 同时落入多个说话段（抢话/接话重叠）：
+    - 短重叠（≤ OVERLAP_MAX 秒）：果断切向新开始发言的说话人（start 最晚，平手取 end 更晚），避免跨重叠吞人；
+    - 较长重叠（> OVERLAP_MAX 秒）：取后续继续发言更久的说话人（end 最晚）。"""
+    covering = [x for x in turns if x["start"] <= t <= x["end"]]
+    if len(covering) == 1:
+        return covering[0]["speaker"]
+    if len(covering) > 1:
+        overlap_dur = min(x["end"] for x in covering) - max(x["start"] for x in covering)
+        if overlap_dur <= OVERLAP_MAX:
+            return max(covering, key=lambda x: (x["start"], x["end"]))["speaker"]
+        return max(covering, key=lambda x: (x["end"], x["start"]))["speaker"]
     best, dist = "?", 0.5
     for x in turns:
-        d = 0.0 if x["start"] <= t <= x["end"] else min(abs(t - x["start"]), abs(t - x["end"]))
+        d = min(abs(t - x["start"]), abs(t - x["end"]))
         if d <= dist:
             best, dist = x["speaker"], d
-            if d == 0.0:
-                break
     return best
 
 
@@ -155,7 +170,7 @@ def _split_sentence_by_speaker(s: dict, turns: list[dict]) -> list[dict]:
     if len(cleaned) < 2:
         return [s]
 
-    # 把边界对齐到附近的标点或停顿；若周围既无标点也无停顿，仅当两侧都足够长（≥1.5s 且 ≥8 字）才硬切，避免把词劈开
+    # 把边界对齐到附近的标点或停顿；若周围既无标点也无停顿，两侧均达到硬切门槛（≥0.6s 且 ≥4 字）也果断切分
     flat = [it for _, its in cleaned for it in its]
     kept_cuts, kept_labels = [], [cleaned[0][0]]
     pos = 0
@@ -168,7 +183,7 @@ def _split_sentence_by_speaker(s: dict, turns: list[dict]) -> list[dict]:
             rdur = right_its[-1]["end"] - right_its[0]["start"]
             lch = _effective_chars(text[left_its[0]["from"]:left_its[-1]["to"]].strip())
             rch = _effective_chars(text[right_its[0]["from"]:right_its[-1]["to"]].strip())
-            if min(ldur, rdur) < 1.5 or min(lch, rch) < 8:
+            if min(ldur, rdur) < HARD_SPLIT_MIN_DUR or min(lch, rch) < HARD_SPLIT_MIN_CHARS:
                 # 不切：保留时长更长的一侧作为主标签
                 if rdur > ldur:
                     kept_labels[-1] = cleaned[idx_run + 1][0]
@@ -255,7 +270,90 @@ def _mean_vector(weighted):
     return [x * target / n for x in mean] if n else mean
 
 
-EMBED_MIN_SECONDS = 0.8
+EMBED_MIN_SECONDS = 0.5
+
+
+def _sentence_clauses(s: dict) -> list[list[dict]]:
+    """把一句话按逗号/分号等子句标点或短停顿（≥ CLAUSE_PAUSE）切成若干子句，
+    过短碎片（< EMBED_MIN_SECONDS 或 < SPEAKER_SPLIT_MIN_CHARS 字）并入相邻子句，保证每段可算声纹。"""
+    items = s.get("items") or []
+    if len(items) < 2:
+        return [items] if items else []
+    text = s["text"]
+    raw_clauses: list[list[dict]] = [[items[0]]]
+    for prev_it, it in zip(items, items[1:]):
+        tail = text[prev_it["from"]:prev_it["to"]].rstrip()
+        last_ch = tail[-1:] if tail else ""
+        if last_ch in CLAUSE_PUNCT or last_ch in ENDS or it["start"] - prev_it["end"] >= CLAUSE_PAUSE:
+            raw_clauses.append([it])
+        else:
+            raw_clauses[-1].append(it)
+    if len(raw_clauses) < 2:
+        return raw_clauses
+
+    def enough(its: list[dict]) -> bool:
+        return its[-1]["end"] - its[0]["start"] >= EMBED_MIN_SECONDS \
+            and _effective_chars(text[its[0]["from"]:its[-1]["to"]].strip()) >= SPEAKER_SPLIT_MIN_CHARS
+
+    merged: list[list[dict]] = []
+    for i, its in enumerate(raw_clauses):
+        if enough(its):
+            merged.append(list(its))
+        elif merged:
+            merged[-1].extend(its)
+        elif i + 1 < len(raw_clauses):
+            raw_clauses[i + 1] = list(its) + raw_clauses[i + 1]
+        else:
+            merged.append(list(its))
+    return merged
+
+
+def _split_sentence_by_voice(s: dict, turns: list[dict], span_vectors: dict | None) -> list[dict]:
+    """句内子句级声纹跳变检测：即使 ASR 用逗号把两人快切连成一句且 diarization 漏切，
+    只要相邻子句都有声纹且余弦 < CLAUSE_VOICE_MIN，就强制拆成独立句段。"""
+    if not span_vectors:
+        return [s]
+    clauses = _sentence_clauses(s)
+    if len(clauses) < 2:
+        return [s]
+    # 每组记录 (items, [(weight, vec), ...], voice_break)
+    groups: list[tuple[list[dict], list[tuple[float, list[float]]], bool]] = []
+    for its in clauses:
+        v = span_vectors.get(span_key(its[0]["start"]))
+        w = max(its[-1]["end"] - its[0]["start"], 0.1)
+        if not groups:
+            groups.append((list(its), [(w, v)] if v else [], False))
+            continue
+        prev_its, prev_vecs, _ = groups[-1]
+        if prev_vecs and v and (_cosine(prev_vecs[-1][1], v) < CLAUSE_VOICE_MIN
+                                or _cosine(_mean_vector(prev_vecs), v) < CLAUSE_VOICE_MIN):
+            groups.append((list(its), [(w, v)], True))
+        else:
+            prev_its.extend(its)
+            if v:
+                prev_vecs.append((w, v))
+    if len(groups) < 2:
+        wvecs = groups[0][1]
+        if wvecs:
+            s = {**s, "_vec": _mean_vector(wvecs)}
+        return [s]
+    text = s["text"]
+    out = []
+    for its, wvecs, vbreak in groups:
+        piece = text[its[0]["from"]:its[-1]["to"]].strip()
+        if not piece:
+            continue
+        votes = Counter()
+        for it in its:
+            votes[_speaker_at(turns, (it["start"] + it["end"]) / 2)] += max(it["end"] - it["start"], 0.01)
+        entry = {"start": its[0]["start"], "end": its[-1]["end"],
+                 "from": its[0]["from"], "to": its[-1]["to"],
+                 "chunk": s["chunk"], "text": text, "votes": votes, "items": its,
+                 "_voice_break": vbreak}
+        if wvecs:
+            entry["_vec"] = _mean_vector(wvecs)
+        out.append(entry)
+    return out or [s]
 
 
 def _utterances(stage1: dict, raw: dict, span_vectors: dict | None = None) -> list[dict]:
@@ -263,18 +361,23 @@ def _utterances(stage1: dict, raw: dict, span_vectors: dict | None = None) -> li
 
     无论「?」还是已标说话人，相邻两句只要都有声纹向量且余弦相似度 < SAME_VOICE_MIN，
     说明声纹发生明显变化（说话人分离漏切或误并），必须拆成独立段落、不合并。
+    同时对单句内的子句（逗号/分号/短停顿）做声纹跳变检测，余弦 < CLAUSE_VOICE_MIN 时强制拆段。
     没有向量（句子太短 / 还没算）就照旧合并。
     合并后的发言带 _vec（各句向量按时长加权平均），供后续声纹纠偏与按声音认人使用。"""
     utterances = []
-    for s in _sentences(raw, stage1["turns"]):
+    turns = stage1["turns"]
+    expanded = []
+    for s in _sentences(raw, turns):
+        expanded.extend(_split_sentence_by_voice(s, turns, span_vectors))
+    for s in expanded:
         known = Counter({k: v for k, v in s["votes"].items() if k != "?"})
         who = known.most_common(1)[0][0] if known else "?"
         text = s["text"][s["from"]:s["to"]].strip()
-        vec = span_vectors.get(span_key(s["start"])) if span_vectors else None
+        vec = s.get("_vec") or (span_vectors.get(span_key(s["start"])) if span_vectors else None)
         weight = max(s["end"] - s["start"], 0.1)
         prev = utterances[-1] if utterances else None
-        mergeable = bool(prev and prev["speaker"] == who and s["start"] - prev["end"] < MERGE_GAP)
-        voice_break = False
+        voice_break = bool(s.get("_voice_break"))
+        mergeable = bool(prev and prev["speaker"] == who and s["start"] - prev["end"] < MERGE_GAP and not voice_break)
         if mergeable and vec and prev.get("_vecs"):
             # 同时比对紧邻上一句和当前段平均声纹：避免段内均值被混合声音拉平而漏掉换人跳变
             last_vec = prev["_vecs"][-1][1]
@@ -309,10 +412,27 @@ def unknown_spans(stage1: dict, raw: dict) -> list[list[float]]:
 
 
 def embed_candidate_spans(stage1: dict, raw: dict, min_seconds: float = EMBED_MIN_SECONDS) -> list[list[float]]:
-    """要算声纹的全部句子时间段（含已标说话人与未知句，过滤掉短于 min_seconds 的句子）。
-    用于相邻同标签句子的声纹变化防合并、以及明显误标句子的声纹重判。"""
-    return [[s["start"], s["end"]] for s in _sentences(raw, stage1["turns"])
-            if s["end"] - s["start"] >= min_seconds]
+    """要算声纹的全部句子及子句时间段（含已标说话人与未知句，过滤掉短于 min_seconds 的片段）。
+    多子句句子直接按子句切段算声纹（每个子句有独立 start，不冲突）；单子句句子按整句算。"""
+    seen: set[str] = set()
+    spans: list[list[float]] = []
+
+    def add(start: float, end: float) -> None:
+        if end - start < min_seconds:
+            return
+        k = span_key(start)
+        if k not in seen:
+            seen.add(k)
+            spans.append([start, end])
+
+    for s in _sentences(raw, stage1["turns"]):
+        clauses = _sentence_clauses(s)
+        if len(clauses) >= 2:
+            for its in clauses:
+                add(its[0]["start"], its[-1]["end"])
+        else:
+            add(s["start"], s["end"])
+    return spans
 
 
 def _check_voice_mismatch(utterances: list[dict], stage1: dict, span_vectors: dict) -> None:

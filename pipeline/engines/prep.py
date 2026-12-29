@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I 模式不�
 import numpy as np, sherpa_onnx, soundfile as sf
 from voiceprint import extractor, turn_embeddings
 
-CLUSTER_THRESHOLD = 1.0      # 0.5（skill 默认）会把手表录音切成二十多个人
+CLUSTER_THRESHOLD = 1.0      # 0.70~0.90 实测会把 4 人会议拆成 17~25 个假说话人；保持 1.0 + 调细 min_duration_off=0.25 提升换人灵敏度
 CHUNK_MAX, JOIN_GAP, PAD = 30.0, 1.0, 0.3
 
 
@@ -44,7 +44,7 @@ def speaker_turns(audio, seg, emb):
             num_threads=4, provider="cpu"),
         embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=emb, num_threads=4, provider="cpu"),
         clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=CLUSTER_THRESHOLD),
-        min_duration_on=0.3, min_duration_off=0.5)
+        min_duration_on=0.25, min_duration_off=0.25)
     assert config.validate()
     names, turns = {}, []
     for r in sherpa_onnx.OfflineSpeakerDiarization(config).process(audio).sort_by_start_time():
